@@ -8,6 +8,10 @@ export interface TranscriptTurn {
   ambiguous_phrases?: string[];
   provider?: string;
   error?: string | null;
+  // New fields from backend
+  alternatives?: Array<{ text: string; confidence: number }>;
+  uncertainty_score?: number;
+  provider_confidence?: number | null;
 }
 
 export interface ConversationState {
@@ -69,6 +73,10 @@ export interface ASRResult {
   provider?: string;
   error?: string | null;
   ok?: boolean;
+  // New fields
+  alternatives?: Array<{ text: string; confidence: number }>;
+  uncertainty_score?: number;
+  provider_confidence?: number | null;
 }
 
 export interface BackendHealth {

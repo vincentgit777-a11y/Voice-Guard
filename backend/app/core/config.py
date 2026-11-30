@@ -36,6 +36,7 @@ class Settings:
     HOST: str = _env("VOICEGRADE_HOST", "0.0.0.0")
     PORT: int = int(_env("VOICEGRADE_PORT", "8000"))
     CORS_ORIGINS: str = _env("VOICEGRADE_CORS_ORIGINS", "*")
+    ENVIRONMENT: str = _env("VOICEGRADE_ENVIRONMENT", "development")
 
     DATABASE_PATH: str = _env("VOICEGRADE_DATABASE_PATH", "voicegrade.db")
 

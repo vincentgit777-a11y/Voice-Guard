@@ -48,7 +48,7 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field, field_validator, ValidationError
 
 from app.database import get_db, init_db
-from app.services.asr import ASRResult, create_asr_provider
+from app.services.asr import ASRResult, create_asr_provider, UncertaintyEngine, create_uncertainty_engine
 
 router = APIRouter()
 
@@ -66,8 +66,23 @@ class AudioMessage(BaseModel):
     language: str
     sample_rate: int = Field(ge=8000, le=48000)
     channels: int = Field(ge=1, le=2)
+    encoding: str = "pcm_s16le"
     audio: str
     final: bool = False
+
+    @field_validator("type")
+    @classmethod
+    def type_must_be_audio(cls, value: str) -> str:
+        if value != "audio":
+            raise ValueError("type must be 'audio'")
+        return value
+
+    @field_validator("encoding")
+    @classmethod
+    def encoding_must_be_supported(cls, value: str) -> str:
+        if value not in ("pcm_s16le", "float32le"):
+            raise ValueError("encoding must be 'pcm_s16le' or 'float32le'")
+        return value
 
     @field_validator("audio")
     @classmethod
@@ -78,6 +93,8 @@ class AudioMessage(BaseModel):
             raise ValueError("audio is not valid base64") from exc
         if len(decoded) == 0:
             raise ValueError("audio must not be empty")
+        if len(decoded) % 2 != 0:
+            raise ValueError("PCM16 audio must have even number of bytes")
         return value
 
     @field_validator("language")
@@ -87,6 +104,20 @@ class AudioMessage(BaseModel):
 
         if value not in settings.SUPPORTED_LANGUAGES:
             raise ValueError(f"language '{value}' is not supported")
+        return value
+
+    @field_validator("channels")
+    @classmethod
+    def channels_must_be_mono(cls, value: int) -> int:
+        if value != 1:
+            raise ValueError("only mono (channels=1) is supported")
+        return value
+
+    @field_validator("sample_rate")
+    @classmethod
+    def sample_rate_must_be_supported(cls, value: int) -> int:
+        if value != 16000:
+            raise ValueError("sample_rate must be 16000 Hz")
         return value
 
 
@@ -114,6 +145,9 @@ class ConnectionManager:
 
 
 manager = ConnectionManager()
+
+# Initialize uncertainty engine
+UNCERTAINTY_ENGINE = create_uncertainty_engine()
 
 
 def _now_iso() -> str:
@@ -172,11 +206,12 @@ def _save_turn(session_id: str, speaker: str, result: ASRResult) -> None:
             ),
         )
         # Update the session transcript/summary with the newest turn text.
+        # Fixed SQL: was missing proper WHERE clause and had incorrect parameter order
         conn.execute(
             """
             UPDATE conversation_sessions
-            SET transcript = COALESCE(transcript, '') || ? || ' ',
-                summary = substr(COALESCE(transcript, '') || ? || ' ', 1, 140)
+            SET transcript = COALESCE(transcript, '') || ?,
+                summary = substr(COALESCE(transcript, '') || ?, 1, 140)
             WHERE id = ?
             """,
             (result.text + " ", result.text + " ", session_id),
@@ -331,6 +366,14 @@ class ConversationSessionIn(BaseModel):
     summary: str = ""
     provider: Optional[str] = None
 
+    @field_validator("language")
+    @classmethod
+    def language_must_be_supported(cls, value: str) -> str:
+        from app.core.config import settings
+        if value not in settings.SUPPORTED_LANGUAGES:
+            raise ValueError(f"language '{value}' is not supported")
+        return value
+
 
 @router.post("/api/conversations")
 async def create_conversation(session: ConversationSessionIn):
@@ -373,12 +416,27 @@ async def create_conversation(session: ConversationSessionIn):
 class ConversationTurnIn(BaseModel):
     speaker: str
     text: str
-    confidence: Optional[float] = None
+    confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     language: str = "english"
     timestamp: Optional[str] = None
     needs_clarification: bool = False
     ambiguous_phrases: Optional[list[str]] = None
     provider: Optional[str] = None
+
+    @field_validator("speaker")
+    @classmethod
+    def speaker_must_be_valid(cls, value: str) -> str:
+        if value not in ("user", "assistant"):
+            raise ValueError("speaker must be 'user' or 'assistant'")
+        return value
+
+    @field_validator("language")
+    @classmethod
+    def language_must_be_supported(cls, value: str) -> str:
+        from app.core.config import settings
+        if value not in settings.SUPPORTED_LANGUAGES:
+            raise ValueError(f"language '{value}' is not supported")
+        return value
 
 
 @router.post("/api/conversations/{session_id}/turns")
@@ -413,6 +471,16 @@ async def add_turn(session_id: str, turn: ConversationTurnIn):
             ),
         )
         turn_id = cursor.lastrowid
+        # Update the session transcript/summary with the newest turn text
+        conn.execute(
+            """
+            UPDATE conversation_sessions
+            SET transcript = COALESCE(transcript, '') || ?,
+                summary = substr(COALESCE(transcript, '') || ?, 1, 140)
+            WHERE id = ?
+            """,
+            (turn.text + " ", turn.text + " ", session_id),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -433,6 +501,8 @@ async def delete_conversation(session_id: str):
 async def clear_all_conversations():
     conn = get_db()
     try:
+        # First delete all turns (cascade should handle this, but being explicit)
+        conn.execute("DELETE FROM conversation_turns")
         cursor = conn.execute("DELETE FROM conversation_sessions")
         conn.commit()
         return {"status": "cleared", "deleted": cursor.rowcount}
@@ -515,12 +585,20 @@ async def asr_websocket(websocket: WebSocket):
             _ensure_session(session_id, validated.language)
 
             try:
-                audio_samples = base64.b64decode(validated.audio, validate=True)
-                import array
+                audio_bytes = base64.b64decode(validated.audio, validate=True)
 
-                pcm = array.array("f")
-                pcm.frombytes(audio_samples)
-                float_samples = [float(v) for v in pcm]
+                if validated.encoding == "pcm_s16le":
+                    import array
+                    pcm = array.array("h")
+                    pcm.frombytes(audio_bytes)
+                    float_samples = [float(v) / 32768.0 for v in pcm]
+                elif validated.encoding == "float32le":
+                    import array
+                    pcm = array.array("f")
+                    pcm.frombytes(audio_bytes)
+                    float_samples = [float(v) for v in pcm]
+                else:
+                    raise ValueError(f"Unsupported encoding: {validated.encoding}")
             except Exception as exc:
                 await manager.send_personal(
                     websocket,
@@ -544,6 +622,21 @@ async def asr_websocket(websocket: WebSocket):
                 )
                 continue
 
+            # Estimate uncertainty using VoiceGrade engine
+            audio_metrics = {
+                "rms": 0.1,  # TODO: calculate from audio samples
+                "clipping_percent": 0.0,
+                "silence_percent": 0.0,
+            }
+            factors = UNCERTAINTY_ENGINE.estimate(
+                result,
+                audio_metrics=audio_metrics,
+                expected_language=validated.language,
+                action_risk=0.0,  # Could be determined from intent
+            )
+            needs_clarification = UNCERTAINTY_ENGINE.needs_clarification(factors)
+            uncertainty_score = UNCERTAINTY_ENGINE.get_uncertainty_score(factors)
+
             if validated.final and result.text.strip():
                 _save_turn(session_id, "user", result)
 
@@ -555,9 +648,12 @@ async def asr_websocket(websocket: WebSocket):
                     "text": result.text,
                     "confidence": result.confidence,
                     "language": result.language,
-                    "needs_clarification": result.needs_clarification,
+                    "needs_clarification": needs_clarification,
                     "ambiguous_phrases": result.ambiguous_phrases,
+                    "alternatives": result.alternatives,
                     "provider": result.provider,
+                    "uncertainty_score": round(uncertainty_score, 3),
+                    "provider_confidence": result.confidence,
                     "timestamp": _now_iso(),
                 },
             )

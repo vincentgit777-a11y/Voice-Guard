@@ -54,7 +54,7 @@ def init_db() -> None:
                 needs_clarification INTEGER NOT NULL DEFAULT 0,
                 ambiguous_phrases TEXT,
                 provider TEXT,
-                FOREIGN KEY (session_id) REFERENCES conversation_sessions(id)
+                FOREIGN KEY (session_id) REFERENCES conversation_sessions(id) ON DELETE CASCADE
             )
             """
         )
@@ -79,6 +79,10 @@ def init_db() -> None:
             cursor, "conversation_turns", "provider", "TEXT"
         )
 
+        # Migration: Add ON DELETE CASCADE to conversation_turns foreign key
+        # SQLite doesn't support ALTER TABLE to change FK constraints, so we recreate the table
+        _migrate_turns_fk_cascade(cursor)
+
         conn.commit()
     finally:
         conn.close()
@@ -92,3 +96,78 @@ def _add_column_if_missing(cursor, table: str, column: str, definition: str) -> 
         cursor.execute(
             f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
         )
+
+
+def _migrate_turns_fk_cascade(cursor) -> None:
+    """Migrate conversation_turns to add ON DELETE CASCADE to foreign key.
+    SQLite doesn't support ALTER TABLE to modify FK constraints, so we recreate the table."""
+    # Check if FK already has ON DELETE CASCADE
+    fk_list = cursor.execute("PRAGMA foreign_key_list(conversation_turns)").fetchall()
+    has_cascade = any(fk[5] == "CASCADE" for fk in fk_list)  # fk[5] is the on_delete action
+
+    if not has_cascade:
+        # Create new table with proper FK
+        cursor.execute(
+            """
+            CREATE TABLE conversation_turns_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                speaker TEXT NOT NULL,
+                text TEXT NOT NULL,
+                confidence REAL,
+                language TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                needs_clarification INTEGER NOT NULL DEFAULT 0,
+                ambiguous_phrases TEXT,
+                provider TEXT,
+                FOREIGN KEY (session_id) REFERENCES conversation_sessions(id) ON DELETE CASCADE
+            )
+            """
+        )
+        # Copy data
+        cursor.execute(
+            """
+            INSERT INTO conversation_turns_new
+            (id, session_id, speaker, text, confidence, language, timestamp,
+             needs_clarification, ambiguous_phrases, provider)
+            SELECT id, session_id, speaker, text, confidence, language, timestamp,
+                   needs_clarification, ambiguous_phrases, provider
+            FROM conversation_turns
+            """
+        )
+        # Drop old and rename new
+        cursor.execute("DROP TABLE conversation_turns")
+        cursor.execute("ALTER TABLE conversation_turns_new RENAME TO conversation_turns")
+
+
+def _migrate_turns_fk_cascade(cursor) -> None:
+    """Recreate conversation_turns table with ON DELETE CASCADE if not already present."""
+    # Check current FK constraint
+    fk_list = cursor.execute("PRAGMA foreign_key_list(conversation_turns)").fetchall()
+    has_cascade = any(fk[5] == 'CASCADE' for fk in fk_list)
+    if has_cascade:
+        return
+
+    # Recreate table with ON DELETE CASCADE
+    cursor.execute("""
+        CREATE TABLE conversation_turns_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            speaker TEXT NOT NULL,
+            text TEXT NOT NULL,
+            confidence REAL,
+            language TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            needs_clarification INTEGER NOT NULL DEFAULT 0,
+            ambiguous_phrases TEXT,
+            provider TEXT,
+            FOREIGN KEY (session_id) REFERENCES conversation_sessions(id) ON DELETE CASCADE
+        )
+    """)
+    cursor.execute("""
+        INSERT INTO conversation_turns_new (id, session_id, speaker, text, confidence, language, timestamp, needs_clarification, ambiguous_phrases, provider)
+        SELECT id, session_id, speaker, text, confidence, language, timestamp, needs_clarification, ambiguous_phrases, provider
+        FROM conversation_turns
+    """)
+    cursor.execute("DROP TABLE conversation_turns")
+    cursor.execute("ALTER TABLE conversation_turns_new RENAME TO conversation_turns")
